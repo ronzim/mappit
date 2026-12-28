@@ -137,6 +137,11 @@ npx mappit-core load ./data --filter-date 2024-01-01 2024-06-30 --export output.
 npx mappit-core load ./data --filter-date 2024-01-01 2024-06-30 --export route.e7.json   # E7 per il blog
 ```
 
+Nel terminale interattivo la barra conta i file mensili letti o, per un singolo file,
+le tre fasi di lettura, parsing e normalizzazione. Per i filtri conta solo quelli richiesti.
+L’esportazione distingue la serializzazione dalla scrittura su disco. I conteggi indicano
+passaggi completati, non il tempo residuo. In una pipeline o in CI restano i normali messaggi.
+
 Tutte le opzioni:
 
 ```
