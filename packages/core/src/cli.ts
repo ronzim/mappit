@@ -25,7 +25,7 @@ import { hideBin } from 'yargs/helpers';
 import ora from 'ora';
 
 import { VERSION } from './index';
-import { detectFormat, parseAuto } from './loaders/auto-detect';
+import { parseAuto } from './loaders/auto-detect';
 import { parseRecords } from './loaders/records';
 import { parseTimelineStandard } from './loaders/timeline-standard';
 import { parseTimelineSemantic } from './loaders/timeline-semantic';
@@ -43,27 +43,51 @@ import type { MappitDataset, DataSource } from './types';
 // Helpers
 // ---------------------------------------------------------------------------
 
-function die(msg: string): never {
+// The CLI is synchronous: ora's timer cannot repaint between these steps.
+// In a pipe or on CI, ora prints one line per phase and never starts spinning.
+function progress(
+    spinner: ora.Ora,
+    phase: string,
+    completed: number,
+    total: number,
+    detail?: string,
+): void {
+    if (!spinner.isSpinning) return;
+    const width = 16;
+    const filled = Math.floor((completed / total) * width);
+    const bar = '#'.repeat(filled) + '-'.repeat(width - filled);
+    spinner.text = `${phase} [${bar}] ${completed}/${total}${detail ? ` — ${detail}` : ''}`;
+    spinner.render();
+}
+
+function die(spinner: ora.Ora, msg: string): never {
+    spinner.stop();
     process.stderr.write(`Error: ${msg}\n`);
     process.exit(1);
 }
 
-/**
- * Read a JSON file synchronously or identify a directory for monthly loading.
- */
-function readInput(filePath: string): { data: unknown; isDirectory: boolean } {
+/** Read and normalize a single file or discover the contents of a Takeout directory. */
+function loadInput(filePath: string, spinner: ora.Ora, format?: string): MappitDataset {
     const resolved = path.resolve(filePath);
     if (!fs.existsSync(resolved)) {
-        die(`file or directory not found: ${resolved}`);
+        die(spinner, `file or directory not found: ${resolved}`);
+    }
+    if (fs.statSync(resolved).isDirectory()) {
+        return loadDirectory(resolved, spinner);
     }
 
-    const stat = fs.statSync(resolved);
-    if (stat.isDirectory()) {
-        return { data: resolved, isDirectory: true };
-    }
+    return loadFile(resolved, spinner, format);
+}
 
+function loadFile(resolved: string, spinner: ora.Ora, format?: string): MappitDataset {
+    progress(spinner, 'Loading', 0, 3, 'reading file');
     const raw = fs.readFileSync(resolved, 'utf-8');
-    return { data: JSON.parse(raw) as unknown, isDirectory: false };
+    progress(spinner, 'Loading', 1, 3, 'parsing JSON');
+    const data: unknown = JSON.parse(raw);
+    progress(spinner, 'Loading', 2, 3, 'normalizing');
+    const dataset = parseDataset(data, format);
+    progress(spinner, 'Loading', 3, 3);
+    return dataset;
 }
 
 /**
@@ -92,17 +116,19 @@ function findFilesRecursive(dir: string, pattern: RegExp): string[] {
  * 2. Records.json anywhere in the tree → parseRecords
  * 3. Timeline.json anywhere in the tree → parseAuto
  */
-function loadDirectory(dirPath: string): MappitDataset {
-    const resolved = path.resolve(dirPath);
-
+function loadDirectory(resolved: string, spinner: ora.Ora): MappitDataset {
     // 1 — Look for monthly files (e.g. 2024_JANUARY.json) anywhere in the tree
     const monthlyFiles = findFilesRecursive(resolved, /^\d{4}_[A-Z]+\.json$/i);
     if (monthlyFiles.length > 0) {
         const fileMap = new Map<string, unknown>();
-        for (const f of monthlyFiles) {
+        const total = monthlyFiles.length;
+        progress(spinner, 'Reading months', 0, total);
+        for (const [i, f] of monthlyFiles.entries()) {
             const key = path.basename(f, '.json');
             const raw = fs.readFileSync(f, 'utf-8');
             fileMap.set(key, JSON.parse(raw) as unknown);
+            const read = i + 1;
+            progress(spinner, 'Reading months', read, total, read === total ? 'merging' : undefined);
         }
         return parseTakeoutMonthly(fileMap);
     }
@@ -111,26 +137,15 @@ function loadDirectory(dirPath: string): MappitDataset {
     for (const name of ['Records.json', 'Timeline.json']) {
         const found = findFilesRecursive(resolved, new RegExp(`^${name}$`, 'i'));
         if (found.length > 0) {
-            const raw = fs.readFileSync(found[0], 'utf-8');
-            return parseAuto(JSON.parse(raw) as unknown);
+            return loadFile(found[0], spinner);
         }
     }
 
-    die(`no supported files found in ${resolved}`);
+    die(spinner, `no supported files found in ${resolved}`);
 }
 
-/**
- * Parse data using a specific format or auto-detect.
- */
-function loadDataset(
-    data: unknown,
-    isDirectory: boolean,
-    format?: string,
-): MappitDataset {
-    if (isDirectory) {
-        return loadDirectory(data as string);
-    }
-
+/** Parse data using a specific format or auto-detect. */
+function parseDataset(data: unknown, format?: string): MappitDataset {
     if (format) {
         switch (format as DataSource) {
             case 'records':
@@ -142,7 +157,7 @@ function loadDataset(
             case 'timeline-ios':
                 return parseTimelineIos(data);
             default:
-                die(
+                throw new Error(
                     `unknown format "${format}". Valid: records, timeline-standard, timeline-semantic, timeline-ios`,
                 );
         }
@@ -241,32 +256,42 @@ function printQuality(ds: MappitDataset): void {
  */
 function applyFilters(
     ds: MappitDataset,
+    spinner: ora.Ora,
     filterDate?: string[],
     filterArea?: string,
     filterActivity?: string,
 ): MappitDataset {
     let result = ds;
+    const total = [filterDate, filterArea, filterActivity].filter(Boolean).length;
+    let completed = 0;
 
     if (filterDate && filterDate.length >= 2) {
+        progress(spinner, 'Filtering', completed, total, 'date');
         const [start, end] = filterDate;
         result = filterByDateRange(result, start, end);
+        completed++;
     }
 
     if (filterArea) {
+        progress(spinner, 'Filtering', completed, total, 'area');
         const parts = filterArea.split(',').map(Number);
         if (parts.length !== 4 || parts.some(isNaN)) {
-            die('--filter-area expects 4 comma-separated numbers: south,west,north,east');
+            die(spinner, '--filter-area expects 4 comma-separated numbers: south,west,north,east');
         }
         const [south, west, north, east] = parts;
         const bounds: BoundingBox = { south, west, north, east };
         result = filterByArea(result, bounds);
+        completed++;
     }
 
     if (filterActivity) {
+        progress(spinner, 'Filtering', completed, total, 'activity');
         const types = filterActivity.split(',').map((t) => t.trim());
         result = filterByActivityType(result, types);
+        completed++;
     }
 
+    progress(spinner, 'Filtering', completed, total);
     return result;
 }
 
@@ -361,8 +386,7 @@ export function run(argv?: string[]): void {
                 try {
                     // 1 — Load
                     spinner.start('Loading data…');
-                    const { data, isDirectory } = readInput(cmdArgv.path as string);
-                    let ds = loadDataset(data, isDirectory, cmdArgv.format);
+                    let ds = loadInput(cmdArgv.path, spinner, cmdArgv.format);
                     spinner.succeed(
                         `Loaded ${ds.source} — ${ds.points.length} points, ${ds.timeline.length} timeline entries`,
                     );
@@ -384,6 +408,7 @@ export function run(argv?: string[]): void {
                         spinner.start('Applying filters…');
                         ds = applyFilters(
                             ds,
+                            spinner,
                             cmdArgv.filterDate as string[] | undefined,
                             cmdArgv.filterArea,
                             cmdArgv.filterActivity,
@@ -406,8 +431,13 @@ export function run(argv?: string[]): void {
                         const format =
                             (cmdArgv.exportFormat as ExportFormat | undefined) ??
                             exportFormatFromPath(cmdArgv.export);
-                        spinner.start(`Exporting ${format} to ${cmdArgv.export}…`);
-                        fs.writeFileSync(cmdArgv.export, exportDataset(ds, format), 'utf-8');
+                        const phase = `Exporting ${format}`;
+                        spinner.start(`${phase} to ${cmdArgv.export}…`);
+                        progress(spinner, phase, 0, 2, 'serializing');
+                        const output = exportDataset(ds, format);
+                        progress(spinner, phase, 1, 2, 'writing file');
+                        fs.writeFileSync(cmdArgv.export, output, 'utf-8');
+                        progress(spinner, phase, 2, 2);
                         spinner.succeed(`Written ${format} to ${cmdArgv.export}`);
                     }
                 } catch (err: unknown) {
