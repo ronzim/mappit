@@ -1,4 +1,5 @@
 import { describe, it, expect } from 'vitest';
+import { computeSummary, parseRecords, recordsToTimeline } from '../src';
 import { simplifyDataset, timelineToPoints } from '../src/transforms';
 import type { MappitDataset } from '../src/types';
 
@@ -178,5 +179,107 @@ describe('timelineToPoints', () => {
         const result = timelineToPoints(ds);
         expect(result.dateRange.min).toBe('2024-01-05T09:00:00Z');
         expect(result.dateRange.max).toBe('2024-01-10T13:00:00Z');
+    });
+});
+
+// ---------------------------------------------------------------------------
+// recordsToTimeline
+// ---------------------------------------------------------------------------
+
+describe('recordsToTimeline', () => {
+    function record(minute: number, lat: number) {
+        return {
+            timestamp: new Date(Date.UTC(2024, 0, 1, 10, minute)).toISOString(),
+            latitudeE7: Math.round(lat * 1e7),
+            longitudeE7: 90_000_000,
+        };
+    }
+
+    it('connects two visits with the timestamped path between them', () => {
+        const locations = [
+            record(0, 45),
+            record(5, 45.0001),
+            record(6, 45.006),
+            record(7, 45.004),
+            record(15, 45.004),
+        ];
+        const ds = parseRecords({ locations: [...locations].reverse() });
+        const original = structuredClone(ds);
+        const result = recordsToTimeline(ds);
+        const times = locations.map(p => p.timestamp);
+
+        expect(result.timeline).toMatchObject([
+            { type: 'visit', startTime: times[0], endTime: times[1], lat: 45, lng: 9 },
+            {
+                type: 'activity',
+                startTime: times[1],
+                endTime: times[3],
+                activityType: 'UNKNOWN',
+                startLocation: { lat: 45.0001, lng: 9 },
+                endLocation: { lat: 45.004, lng: 9 },
+                path: [
+                    { lat: 45.0001, lng: 9, timestamp: times[1] },
+                    { lat: 45.006, lng: 9, timestamp: times[2] },
+                    { lat: 45.004, lng: 9, timestamp: times[3] },
+                ],
+            },
+            { type: 'visit', startTime: times[3], endTime: times[4], lat: 45.004, lng: 9 },
+        ]);
+        // The trip doubles back, so its length exceeds the straight-line distance.
+        expect(computeSummary(result).totalDistanceMeters).toBeCloseTo(878.44, 1);
+        expect(ds).toEqual(original);
+        expect(result.points).toEqual(original.points);
+        expect(result.dateRange).toEqual(original.dateRange);
+        expect(result.source).toBe('records');
+    });
+
+    it('keeps a short pause inside a continuous trip and skips unusable fixes', () => {
+        const ds = parseRecords({
+            locations: [
+                record(0, 0),
+                record(1, 0.002),
+                record(5, 0.002),
+                record(6, 91),
+                { ...record(7, 0), timestamp: '' },
+                record(8, 0.004),
+            ],
+        });
+        const { timeline } = recordsToTimeline(ds);
+        expect(timeline).toMatchObject([{ type: 'activity', path: { length: 4 } }]);
+    });
+
+    it('measures the visit radius from the first fix even when each step is short', () => {
+        const ds = parseRecords({
+            locations: [record(0, 0), record(3, 0.0006), record(6, 0.0012)],
+        });
+        expect(recordsToTimeline(ds).timeline).toMatchObject([{ type: 'activity' }]);
+    });
+
+    it('does not infer travel or a prolonged stay across a gap in recording', () => {
+        const ds = parseRecords({
+            locations: [record(0, 0), record(5, 0), record(120, 0), record(122, 0.004)],
+        });
+        const { timeline } = recordsToTimeline(ds);
+        expect(timeline).toMatchObject([
+            { type: 'visit', endTime: ds.points[1].timestamp },
+            { type: 'activity', startTime: ds.points[2].timestamp },
+        ]);
+    });
+
+    it('does not duplicate or replace an existing timeline', () => {
+        const ds = parseRecords({ locations: [record(0, 0), record(5, 0)] });
+        ds.timeline = makeDataset().timeline;
+        expect(recordsToTimeline(ds).timeline).toEqual(makeDataset().timeline);
+    });
+
+    it('needs elapsed time and movement to form a trip', () => {
+        for (const locations of [
+            [],
+            [record(0, 0)],
+            [record(0, 0), record(0, 1)],
+            [record(0, 0), record(1, 0)],
+        ]) {
+            expect(recordsToTimeline(parseRecords({ locations })).timeline).toEqual([]);
+        }
     });
 });
