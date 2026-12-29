@@ -63,7 +63,7 @@ export {
 } from './filters';
 
 // Phase 2.2 — Transforms
-export { simplifyDataset, timelineToPoints } from './transforms';
+export { simplifyDataset, timelineToPoints, recordsToTimeline } from './transforms';
 
 // Phase 2.3 — Statistics
 export {

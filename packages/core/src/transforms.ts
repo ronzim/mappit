@@ -4,11 +4,14 @@
  * All transforms return **new** objects — inputs are never mutated.
  */
 
+import { distance } from './geo';
+import { sanitizeDataset } from './quality';
 import type {
     MappitDataset,
     LocationPoint,
     ActivitySegment,
     PlaceVisit,
+    TimelineEntry,
 } from './types';
 
 // ---------------------------------------------------------------------------
@@ -131,4 +134,82 @@ export function timelineToPoints(dataset: MappitDataset): MappitDataset {
         points: allPoints,
         timeline: dataset.timeline,
     };
+}
+
+// ---------------------------------------------------------------------------
+// recordsToTimeline
+// ---------------------------------------------------------------------------
+
+const VISIT_RADIUS_METERS = 100;
+const MIN_VISIT_MS = 5 * 60_000;
+const MAX_GAP_MS = 60 * 60_000;
+
+/**
+ * Infer a timeline from Records.json without changing the raw points or
+ * replacing an existing timeline. Only valid fixes participate.
+ *
+ * Consecutive fixes within 100 m of the first fix for at least five minutes
+ * form a visit at that fix. The paths between visits have no inferred travel
+ * mode. A gap of more than an hour breaks both visits and paths.
+ */
+export function recordsToTimeline(dataset: MappitDataset): MappitDataset {
+    if (dataset.timeline.length || dataset.points.length < 2) return { ...dataset };
+
+    const samples = sanitizeDataset(dataset).points
+        .map(point => ({ point, time: Date.parse(point.timestamp) }))
+        .sort((a, b) => a.time - b.time);
+    const timeline: TimelineEntry[] = [];
+
+    function addActivity(start: number, end: number): void {
+        if (samples[start].time === samples[end].time) return;
+        const first = samples[start].point;
+        const last = samples[end].point;
+        const path: ActivitySegment['path'] = [];
+        let distanceMeters = 0;
+        for (let i = start; i <= end; i++) {
+            const { lat, lng, timestamp } = samples[i].point;
+            path.push({ lat, lng, timestamp });
+            if (i > start) distanceMeters += distance(samples[i - 1].point, samples[i].point);
+        }
+        if (!distanceMeters) return;
+        timeline.push({
+            type: 'activity',
+            startTime: first.timestamp,
+            endTime: last.timestamp,
+            activityType: 'UNKNOWN',
+            distanceMeters,
+            startLocation: { lat: first.lat, lng: first.lng },
+            endLocation: { lat: last.lat, lng: last.lng },
+            path,
+        });
+    }
+
+    let tripStart = 0;
+    let clusterStart = 0;
+    for (let i = 1; i <= samples.length; i++) {
+        const first = samples[clusterStart];
+        const last = samples[i - 1];
+        const next = samples[i];
+        const interrupted = !next || next.time - last.time > MAX_GAP_MS;
+        if (!interrupted && distance(first.point, next.point) <= VISIT_RADIUS_METERS) continue;
+
+        if (last.time - first.time >= MIN_VISIT_MS) {
+            // Share the arrival and departure fixes with the adjoining paths.
+            addActivity(tripStart, clusterStart);
+            timeline.push({
+                type: 'visit',
+                startTime: first.point.timestamp,
+                endTime: last.point.timestamp,
+                lat: first.point.lat,
+                lng: first.point.lng,
+            });
+            tripStart = i - 1;
+        }
+        if (interrupted) {
+            addActivity(tripStart, i - 1);
+            tripStart = i;
+        }
+        clusterStart = i;
+    }
+    return { ...dataset, timeline };
 }
